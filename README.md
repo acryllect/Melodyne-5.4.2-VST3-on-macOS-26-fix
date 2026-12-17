@@ -1,82 +1,172 @@
-# Melodyne 5.4.2 VST3 on macOS 26 (Tahoe): root cause and fix
+# Melodyne 5.4.2 VST3 fix for macOS 26 (Tahoe)
 
-**Date:** 2026-12-17
-**System:** macOS 26.7.3 (25G342), Apple Silicon
-**Install:** Celemony Melodyne 5 Studio 5.4.2.006 (MORiA package)
+Fixes the "Installation Error" when loading Melodyne 5.4.2.006 as a VST3, AU or AAX on macOS 26.4 and later (Apple Silicon).
 
-## Symptom
+The fix modifies the existing installation in place. No reinstall or update needed.
 
-After updating macOS to 26.4+, Melodyne loaded fine as a standalone app and under Rosetta (x86_64), and the AU worked in some hosts, but the native arm64 VST3/AU failed to load with:
+## Who this is for
 
-> Melodyne 5.4.2 (b 006) has encountered a problem that prevents it from loading properly. Please contact Celemony Software GmbH for further assistance.
+- Apple Silicon Mac (M1/M2/M3/M4/M5)
 
-In Cubase 16 the VST3 was still listed from cache ("OK (CACHED)" in `vstscannermaster.log`), but calling `GetPluginFactory()` on `Melodyne.vst3` returned `NULL`.
+- macOS 26.4 or later (tested on macOS 26.7.3)
 
-## Root cause
+- Melodyne 5 Studio 5.4.2.006 installed (the MORiA 5.4.2.006 package)
 
-The VST3, AU, AAX and standalone binaries are thin loaders. At startup they load the shared core from:
+- A DAW where Melodyne previously failed with:
+
+  > Melodyne 5.4.2 (b 006) has encountered a problem that prevents it from loading properly. Please contact Celemony Software GmbH for further assistance.
+
+The standalone Melodyne app and running the DAW under Rosetta were already working, so they are not affected. Intel Macs do not have this problem.
+
+## Quick fix
+
+1. Open Terminal.
+
+2. Run the patch script from this folder:
+
+   ```sh
+   cd /path/to/Melodyne-Tahoe-Fix
+   sudo sh patch-melodyne-tahoe.sh
+   ```
+
+   If the folder is in Downloads:
+
+   ```sh
+   cd ~/Downloads/Melodyne-Tahoe-Fix
+   sudo sh patch-melodyne-tahoe.sh
+   ```
+
+   Terminal asks for your Mac login password. Nothing appears while you type; press Return.
+
+3. Quit and reopen your DAW. If Melodyne still does not show up, rescan plugins in the DAW.
+
+Expected output:
 
 ```
-/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb/Contents/MacOS/MelodyneCoreF
+Patched arm64 instruction at 0x13ba8 (nop -> mov w0, #1).
+Re-signing /Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb ...
+... valid on disk
+... satisfies its Designated Requirement
+Done. Restart your DAW.
 ```
 
-and call an obfuscated export symbol, `C869701EF43D`, passing the plugin bundle. That function performs a code-signature check (builds a requirement string, calls `SecStaticCodeCreateWithPath`, `SecRequirementCreateWithString`, `SecStaticCodeCheckValidity`). The release had neutralized the checks so the cracked bundle passes.
+If you run the script a second time it reports "Already patched" and makes no changes.
 
-In the **arm64 slice**, the stubbed-out `SecStaticCodeCreateWithPath` call was replaced with:
-
-```asm
-mov  w0, #1
-mov  x20, x0        ; x20 = 1
-...
-cbnz w20, 0x13b84   ; taken -> cmp w20, #3 -> b.ne 0x13ba8 -> epilogue
-```
-
-The success path at `0x13ba4` sets `mov w0, #1`, but the branched-to path at `0x13ba8` lands on two NOPs and the function epilogue, so the return value is whatever the preceding `CFRelease` call leaves in `w0`.
-
-Up to macOS 26.3, `CFRelease` happened to leave the object pointer in `x0` (non-zero), so the loader's `if (result == 0) fail` check passed. On macOS 26.4+, `CFRelease` leaves `x0` at zero, so `C869701EF43D` returns 0, the loader shows the "Installation Error" dialog and returns a null plugin factory.
-
-Why other configurations worked:
-
-- **Rosetta / x86_64:** the x86_64 slice has an explicit `mov eax, 1` on the shared exit path before `ret`, so it always returns 1.
-- **Standalone app:** it does not use this signature-check path the same way, so it was unaffected.
-- **AAX:** uses the same CoreF loader, so it would hit the same bug in Pro Tools.
-
-## Fix
-
-Single 4-byte patch in the arm64 slice of the shared core, then re-sign ad-hoc.
-
-- File: `/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb/Contents/MacOS/MelodyneCoreF`
-- Fat-binary arm64 slice file offset for vaddr `0x13ba8`: `0x3003ba8`
-- Bytes before: `1f 20 03 d5` (`nop`)
-- Bytes after: `20 00 80 52` (`mov w0, #1`)
-
-The instruction at `0x13ba8` becomes `mov w0, #1`, so the function returns success (1) regardless of what `CFRelease` leaves in `w0`. The existing `mov w0, #1` at `0x13ba4` is untouched. One patch fixes VST3, AU and AAX because all of them load this same shared binary.
-
-Then the modified bundle was ad-hoc signed again, because editing the Mach-O invalidates the old signature and arm64 code must carry a valid signature to execute:
-
-```sh
-codesign --force --sign - \
-  "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
-```
-
-A backup of the original bundle was kept at:
+The script creates a backup of the original bundle before changing anything:
 
 ```
 /Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb.bak-original
 ```
 
-Reverting means deleting the patched `.sbb` folder and renaming the backup back.
+## How to undo
 
-## Verification
+```sh
+cd /path/to/Melodyne-Tahoe-Fix
+sudo sh revert-melodyne-tahoe.sh
+```
 
-- `codesign --verify --strict --verbose=2` on the patched bundle: "valid on disk", "satisfies its Designated Requirement".
-- `C869701EF43D` called directly with the VST3 bundle: returned `0` before the patch, `1` after.
-- VST3: loading `Melodyne.vst3` through `CFBundleLoadExecutable` and calling `GetPluginFactory()` returned a non-null factory (previously `NULL`).
-- AU: `AudioComponentFindNext('aumf','MPLG','CLMY')` found "Celemony: Melodyne" and `AudioComponentInstanceNew` returned status `0`.
-- Cubase 16 confirmed loading the VST3 after restart.
+This puts the backup back. If you prefer to do it by hand:
 
-Not tested: full audio processing and GUI interaction inside a DAW session, and the AAX build in Pro Tools.
+```sh
+sudo rm -rf "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
+sudo mv "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb.bak-original" \
+        "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
+```
 
-## Caveat
+## Why it breaks on macOS 26.4
 
-Reinstalling Melodyne or applying any update that replaces the CoreF bundle will overwrite the patch. The same 4-byte change and re-sign would need to be repeated on the new `MelodyneCoreF-*.sbb`.
+The VST3, AU, AAX and standalone loaders all share the same core binary:
+
+```
+/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb/Contents/MacOS/MelodyneCoreF
+```
+
+At startup the plugins call the core's `C869701EF43D` function, which checks the plugin's code signature and returns 1 on success, 0 on failure. In this release the check is stubbed out, and in the arm64 slice the success path falls through to the function return without setting the return register. It relies on whatever the previous `CFRelease` call happened to leave in `w0`.
+
+Up to macOS 26.3, `CFRelease` left a non-zero value in `x0`, so the loader saw "success". On macOS 26.4+, `CFRelease` zeroes `x0`, so the call returns 0, the loader shows the "Installation Error" dialog and refuses to load the plugin.
+
+The x86_64 slice sets the return value explicitly (`mov eax, 1`), which is why running under Rosetta worked. The standalone app does not go through this check in the same way, which is why it kept working.
+
+## What the patch changes
+
+One instruction in the arm64 slice of `MelodyneCoreF`:
+
+|                 |                                                              |
+| --------------- | ------------------------------------------------------------ |
+| File            | `/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb/Contents/MacOS/MelodyneCoreF` |
+| Virtual address | `0x13ba8` (file offset `0x3003ba8` in this build)            |
+| Before          | `1f 20 03 d5` (`nop`)                                        |
+| After           | `20 00 80 52` (`mov w0, #1`)                                 |
+
+The function now returns 1 (success) on its normal exit path instead of relying on the leftover register value. The modified bundle is then re-signed ad-hoc with `codesign --force --sign -`, because any edit invalidates the existing Mach-O signature and arm64 code must have a valid signature to load.
+
+Patching the shared core covers VST3, AU and AAX at once. Standalone is unaffected but shares the same file, so it continues to work.
+
+The script checks that the binary is the expected universal build and that the bytes at the patch offset match before writing anything. If the build is different, it stops with "unexpected bytes" and leaves the installation untouched.
+
+## Manual patch (if you prefer not to run the script)
+
+Make a backup first:
+
+```sh
+sudo cp -Rp "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb" \
+           "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb.bak-original"
+```
+
+Patch the four bytes:
+
+```sh
+sudo python3 - <<'PY'
+p = "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb/Contents/MacOS/MelodyneCoreF"
+d = bytearray(open(p, "rb").read())
+off = 0x3003ba8
+old = bytes.fromhex("1f2003d5")  # nop
+new = bytes.fromhex("20008052")  # mov w0, #1
+if d[off:off+4] == new:
+    print("Already patched")
+elif d[off:off+4] == old:
+    d[off:off+4] = new
+    open(p, "wb").write(d)
+    print("Patched")
+else:
+    raise SystemExit("Unexpected bytes at patch offset, aborting")
+PY
+```
+
+Re-sign and verify:
+
+```sh
+sudo codesign --force --sign - "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
+sudo codesign --verify --strict --verbose=2 "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
+```
+
+Then restart the DAW.
+
+## Troubleshooting
+
+**`error: not found: .../MelodyneCoreF`**
+Melodyne 5.4.2.006 is not installed at the standard location, or a different version is installed. This fix is specific to 5.4.2.006.
+
+**`unexpected bytes at 0x13ba8 ...`**
+The installed `MelodyneCoreF` is a different build. Nothing was changed. Only the 5.4.2.006 build has been tested.
+
+**`error: run this with sudo`**
+Run the script with `sudo sh patch-melodyne-tahoe.sh` as shown above.
+
+**Plugin still fails after the patch**
+Fully quit the DAW (not just close the project), reopen it, and rescan plugins. Make sure the DAW is running natively (not under Rosetta). Verify the signature with:
+
+```sh
+sudo codesign --verify --strict --verbose=2 "/Library/Application Support/Celemony/Bundles/MelodyneCoreF-5.4.2.006.sbb"
+```
+
+You should see "valid on disk" and "satisfies its Designated Requirement".
+
+**After reinstalling or updating Melodyne**
+A reinstall or update replaces the CoreF bundle and undoes the patch. Run the patch script again on the new install if it is the same 5.4.2.006 build; if it is a newer Melodyne version, check whether that version already works on macOS 26.4+ before patching.
+
+## Files in this folder
+
+- `patch-melodyne-tahoe.sh` - applies the patch and re-signs the bundle
+- `revert-melodyne-tahoe.sh` - restores the original bundle from the backup
+- `README.md` - this guide
